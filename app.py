@@ -4,6 +4,7 @@ Monitors PDMR (Managers' Transactions) from Nasdaq Helsinki.
 Run: streamlit run app.py
 """
 
+import html
 import json
 import re
 import time
@@ -29,8 +30,14 @@ REQUEST_DELAY = 0.4  # seconds between detail-page fetches
 MAX_RETRIES = 3
 PAGE_SIZE = 200
 MARKETS = ["Main Market, Helsinki", "First North Finland"]
+# Finnish-only filings use a different CNS category and have no English counterpart.
+SOURCE_QUERIES = [
+    {"language": "en", "cnscategory": "Managers' Transactions"},
+    {"language": "fi", "cnscategory": "Johtohenkilöiden liiketoimet"},
+]
 CACHE_DIR = Path(__file__).parent / "data"
 CACHE_FILE = CACHE_DIR / "transactions.json"
+CACHE_VERSION = 3
 DEFAULT_DAYS = 30
 
 # ─── Rate Limiter ─────────────────────────────────────────────────────────────
@@ -74,8 +81,8 @@ def _get(url: str, params: dict | None = None, timeout: int = 30) -> requests.Re
 # ─── Listing API ──────────────────────────────────────────────────────────────
 
 
-def _fetch_market_listings(market: str, days: int) -> list[dict]:
-    """Paginate through a single market's announcements within `days`."""
+def _fetch_market_listings(market: str, days: int, language: str, cnscategory: str) -> list[dict]:
+    """Paginate through a single market/language/category within `days`."""
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     items: list[dict] = []
     start = 0
@@ -87,50 +94,143 @@ def _fetch_market_listings(market: str, days: int) -> list[dict]:
             "showAttachments": "true",
             "countResults": "false",
             "market": market,
-            "cnscategory": "Managers' Transactions",
-            "language": "en",
+            "cnscategory": cnscategory,
+            "language": language,
             "limit": str(PAGE_SIZE),
             "start": str(start),
         }
-        try:
-            r = _get(API_URL, params=params)
-            data = r.json()
-        except Exception:
-            break
+        r = _get(API_URL, params=params)
+        data = r.json()
 
         page_items = data.get("results", {}).get("item", [])
+        if isinstance(page_items, dict):
+            page_items = [page_items]
         if not page_items:
             break
 
+        page_had_recent = False
         for item in page_items:
+            # The market filter is fuzzy: dual-listed issuers leak other venues.
+            if item.get("market") and item.get("market") != market:
+                continue
             rt = _parse_release_time(item.get("releaseTime", ""))
             if rt and rt < cutoff:
-                return items
+                continue
+            item["_query_lang"] = language
             items.append(item)
+            page_had_recent = True
 
         if len(page_items) < PAGE_SIZE:
+            break
+        last_rt = _parse_release_time(page_items[-1].get("releaseTime", ""))
+        if (last_rt and last_rt < cutoff) or not page_had_recent:
             break
         start += PAGE_SIZE
 
     return items
 
 
+_HEADLINE_NOISE = re.compile(
+    r"(?i)managers['\u2019]?\s*transactions|johtohenkilöiden liiketoimet|"
+    r"johdon liiketoimet|yhtiötiedote|pörssitiedote|stock exchange release"
+)
+
+
+def _listing_fingerprint(item: dict) -> tuple:
+    """Identify EN/FI pairs of the same filing (company + minute + headline tail)."""
+    company = (item.get("company") or "").strip().lower()
+    rt = _parse_release_time(item.get("releaseTime", ""))
+    minute = rt.replace(second=0, microsecond=0) if rt else None
+    headline = item.get("headline") or ""
+    tail = headline
+    for sep in (" – ", " - ", ": ", " ("):
+        parts = headline.split(sep)
+        if len(parts) > 1:
+            tail = parts[-1]
+            break
+    tail = _HEADLINE_NOISE.sub("", tail)
+    tail = re.sub(r"[^0-9a-zA-ZåäöÅÄÖéÉüÜ]+", " ", tail).strip().lower()
+    return (company, minute, tail)
+
+
+def _tails_related(a: str, b: str) -> bool:
+    """True when EN/FI headline tails describe the same person/entity."""
+    if not a or not b:
+        return False
+    if a == b or a in b or b in a:
+        return True
+    ta, tb = set(a.split()), set(b.split())
+    if {t for t in ta & tb if len(t) >= 4}:
+        return True
+    for token in ta | tb:
+        if len(token) < 6:
+            continue
+        other = b if token in ta else a
+        if token[:6] in other:
+            return True
+    return False
+
+
+def _dedupe_listings(items: list[dict]) -> list[dict]:
+    """Keep English when an EN/FI pair exists; keep Finnish-only filings."""
+    en_fps: set[tuple] = set()
+    en_exact: set[tuple] = set()
+    en_tails: dict[tuple, list[str]] = {}
+    for item in items:
+        lang = item.get("language") or item.get("_query_lang")
+        if lang != "en":
+            continue
+        fp = _listing_fingerprint(item)
+        en_fps.add(fp)
+        en_exact.add(((item.get("company") or "").strip().lower(), item.get("releaseTime")))
+        en_tails.setdefault((fp[0], fp[1]), []).append(fp[2])
+
+    out: list[dict] = []
+    seen_ids: set = set()
+    for item in items:
+        did = item.get("disclosureId")
+        if did in seen_ids:
+            continue
+        lang = item.get("language") or item.get("_query_lang")
+        if lang == "fi":
+            fp = _listing_fingerprint(item)
+            if fp[2] and fp in en_fps:
+                continue
+            if any(_tails_related(fp[2], tail) for tail in en_tails.get((fp[0], fp[1]), [])):
+                continue
+            if not fp[2]:
+                key = ((item.get("company") or "").strip().lower(), item.get("releaseTime"))
+                if key in en_exact:
+                    continue
+        seen_ids.add(did)
+        out.append(item)
+    return out
+
+
 def fetch_listings(days: int) -> list[dict]:
-    """Fetch announcements from all Finnish markets, deduplicated."""
+    """Fetch announcements from all Finnish markets, both languages, deduplicated."""
     all_items: list[dict] = []
-    seen_ids: set[int] = set()
+    seen_ids: set = set()
 
     for market in MARKETS:
-        market_items = _fetch_market_listings(market, days)
-        for item in market_items:
-            did = item.get("disclosureId")
-            if did not in seen_ids:
+        for query in SOURCE_QUERIES:
+            try:
+                market_items = _fetch_market_listings(
+                    market, days, query["language"], query["cnscategory"]
+                )
+            except Exception:
+                continue
+            for item in market_items:
+                did = item.get("disclosureId")
+                if did in seen_ids:
+                    continue
                 seen_ids.add(did)
                 all_items.append(item)
 
-    # Sort by releaseTime descending
+    all_items = _dedupe_listings(all_items)
     all_items.sort(
-        key=lambda x: _parse_release_time(x.get("releaseTime", "")) or datetime.min.replace(tzinfo=timezone.utc),
+        key=lambda x: _parse_release_time(x.get("releaseTime", ""))
+        or datetime.min.replace(tzinfo=timezone.utc),
         reverse=True,
     )
     return all_items
@@ -146,40 +246,51 @@ def _parse_release_time(s: str) -> datetime | None:
 
 # ─── Detail-page parsing ─────────────────────────────────────────────────────
 
-# Regex patterns for field extraction
+# Regex patterns for field extraction (English + Finnish MAR templates)
 _RE = {
-    "name": re.compile(r"Name\s*:\s*(.+)", re.I),
-    "position": re.compile(r"Position\s*:\s*(.+)", re.I),
-    "issuer": re.compile(r"Issuer\s*:\s*(.+)", re.I),
+    "name": re.compile(r"(?:Name|Nimi)\s*:\s*(.+)", re.I),
+    "position": re.compile(r"(?:Position|Asema)\s*:\s*(.+)", re.I),
+    "issuer": re.compile(r"(?:Issuer|Liikkeeseenlaskija)\s*:\s*(.+)", re.I),
     "lei": re.compile(r"LEI\s*:\s*([A-Z0-9]{20})", re.I),
-    "notification_type": re.compile(r"Notification type\s*:\s*(.+)", re.I),
-    "reference": re.compile(r"Reference number\s*:\s*(.+)", re.I),
-    "txn_date": re.compile(r"Transaction date\s*:\s*(\d{4}-\d{2}-\d{2})"),
-    "venue": re.compile(r"Venue\s*:\s*(.+)", re.I),
-    "instrument": re.compile(r"Instrument type\s*:\s*(.+)", re.I),
+    "notification_type": re.compile(r"(?:Notification type|Ilmoituksen luonne)\s*:\s*(.+)", re.I),
+    "reference": re.compile(r"(?:Reference number|Viitenumero)\s*:\s*(.+)", re.I),
+    "txn_date": re.compile(
+        r"(?:Transaction date|Liiketoimen päivämäärä)\s*:\s*"
+        r"(\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{4})"
+    ),
+    "venue": re.compile(r"(?:Venue|Kauppapaikka)\s*:\s*(.+)", re.I),
+    "instrument": re.compile(r"(?:Instrument type|Instrumenttityyppi)\s*:\s*(.+)", re.I),
     "isin": re.compile(r"ISIN\s*:\s*([A-Z]{2}[A-Z0-9]{9,10})"),
-    "nature": re.compile(r"Nature of (?:the )?transaction\s*:\s*(.+)", re.I),
-    # (1): Volume: 2391 Unit price: 6.3015 EUR
+    "nature": re.compile(
+        r"(?:Nature of (?:the )?transaction|Liiketoimen luonne)\s*:\s*(.+)", re.I
+    ),
+    # (1): Volume: 2391 Unit price: 6.3015 EUR  /  (1): Volyymi: 4 500 Yksikköhinta: 2.86 EUR
     "detail": re.compile(
-        r"\((\d+)\)\s*:\s*Volume\s*:\s*([\d\s,.]+?)\s*(?:Unit price|Price)\s*:\s*([\d\s,.]+)\s*(?:EUR)?",
+        r"\((\d+)\)\s*:\s*(?:Volume|Volyymi)\s*:\s*([\d\s,.]+?)\s*"
+        r"(?:Unit price|Yksikköhinta|Price)\s*:\s*([\d\s,.]+)\s*(?:EUR)?",
         re.I,
     ),
-    # Volume: 3195 Unit price: 13.93 EUR  (no (N): prefix — Apetit style)
+    # Volume: 3195 Unit price: 13.93 EUR  (no (N): prefix)
+    # Volyymi 500 Yksikköhinta: 14.1 EUR   (Saga Furs style, optional colon)
     "detail_bare": re.compile(
-        r"^Volume\s*:\s*([\d\s,.]+?)\s*(?:Unit price|Price)\s*:\s*([\d\s,.]+)\s*(?:EUR)?",
+        r"^(?:Volume|Volyymi)\s*:?\s*([\d\s,.]+?)\s*"
+        r"(?:Unit price|Yksikköhinta|Price)\s*:\s*([\d\s,.]+)\s*(?:EUR)?",
         re.I,
     ),
-    # "Volume: 49204 Volume weighted average price: 1.74985 EUR" (same line)
+    # Aggregated volume + VWAP / keskihinta on the same line
     "agg_volume": re.compile(
-        r"(?:Aggregated.*?)?Volume\s*:\s*([\d\s,.]+?)\s*Volume weighted average price",
+        r"(?:Volume|Volyymi)\s*:\s*([\d\s,.]+?)\s*"
+        r"(?:Volume weighted average price|Keskihinta)",
         re.I,
     ),
     "agg_price": re.compile(
-        r"Volume weighted average price\s*:\s*([\d\s,.]+)", re.I
+        r"(?:Volume weighted average price|Keskihinta)\s*:\s*([\d\s,.]+)", re.I
     ),
-    # Fallback: standalone "Volume weighted average price:" on its own line
     "agg_price_standalone": re.compile(
-        r"^Volume weighted average price\s*:\s*([\d\s,.]+)", re.I
+        r"^(?:Volume weighted average price|Keskihinta)\s*:\s*([\d\s,.]+)", re.I
+    ),
+    "txn_date_line": re.compile(
+        r"^(?:Transaction date|Liiketoimen päivämäärä)\s*:", re.I
     ),
 }
 
@@ -231,27 +342,76 @@ def _extract_text_lines(html: str) -> list[str]:
     return [line.strip() for line in text.split("\n") if line.strip()]
 
 
+def _normalize_txn_date(raw: str) -> str | None:
+    """Normalize ISO or Finnish D.M.YYYY dates to YYYY-MM-DD."""
+    raw = (raw or "").strip()
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw)
+    if m:
+        return raw
+    m = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})$", raw)
+    if m:
+        day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        try:
+            datetime(year, month, day)
+        except ValueError:
+            return None
+        return f"{year:04d}-{month:02d}-{day:02d}"
+    return None
+
+
 def _split_transaction_blocks(lines: list[str]) -> list[list[str]]:
-    """Split lines into transaction blocks on '____' dividers or 'Transaction date' repeats."""
+    """Split lines into transaction blocks on '____' dividers or repeated trade dates."""
     blocks: list[list[str]] = []
     current: list[str] = []
+    current_has_date = False
 
     for line in lines:
         if re.match(r"^_{4,}$", line):
             if current:
                 blocks.append(current)
                 current = []
-        else:
-            current.append(line)
+                current_has_date = False
+            continue
+        if _RE["txn_date_line"].match(line) and current_has_date:
+            blocks.append(current)
+            current = [line]
+            continue
+        if _RE["txn_date_line"].match(line):
+            current_has_date = True
+        current.append(line)
     if current:
         blocks.append(current)
 
     return blocks if blocks else [lines]
 
 
+_WRAPPED_FIELD = re.compile(
+    r"^(Name|Nimi|Position|Asema|Issuer|Liikkeeseenlaskija|Notification type|"
+    r"Ilmoituksen luonne|Reference number|Viitenumero|Transaction date|"
+    r"Liiketoimen päivämäärä|Venue|Kauppapaikka|Instrument type|Instrumenttityyppi|"
+    r"ISIN|Nature of (?:the )?transaction|Liiketoimen luonne|"
+    r"Volume weighted average price|Keskihinta|Volume|Volyymi)\s*:\s*$",
+    re.I,
+)
+
+
+def _join_wrapped_fields(lines: list[str]) -> list[str]:
+    """Join 'Label:' on one line with the value on the next (HTML wrapping)."""
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        if _WRAPPED_FIELD.match(lines[i]) and i + 1 < len(lines):
+            out.append(f"{lines[i]} {lines[i + 1]}")
+            i += 2
+            continue
+        out.append(lines[i])
+        i += 1
+    return out
+
+
 def parse_announcement(html: str) -> list[dict]:
     """Parse a detail-page HTML into one or more transaction dicts."""
-    lines = _extract_text_lines(html)
+    lines = _join_wrapped_fields(_extract_text_lines(html))
     if not lines:
         return []
 
@@ -295,10 +455,10 @@ def _extract_person_info(lines: list[str]) -> dict:
     for line in lines:
         ll = line.lower()
 
-        # Detect section headers
-        if "person subject to" in ll:
+        # Detect section headers (EN + FI)
+        if "person subject to" in ll or "ilmoitusvelvollinen" in ll:
             section = "subject"
-        elif "person discharging" in ll:
+        elif "person discharging" in ll or "johtotehtävissä toimiva" in ll:
             section = "pdmr"
 
         m_name = _RE["name"].search(line)
@@ -307,7 +467,7 @@ def _extract_person_info(lines: list[str]) -> dict:
         # Capture subject person (first Name/Position after "Person subject to")
         if section == "subject":
             if not info.get("name") and m_name:
-                info["name"] = m_name.group(1).strip()
+                info["name"] = re.sub(r"\s+", " ", m_name.group(1).strip())
             if not info.get("position") and m_pos:
                 info["position"] = m_pos.group(1).strip()
 
@@ -316,6 +476,7 @@ def _extract_person_info(lines: list[str]) -> dict:
             if not info.get("related_pdmr") and m_name:
                 val = m_name.group(1).strip()
                 # Don't re-capture the same name
+                val = re.sub(r"\s+", " ", val)
                 if val != info.get("name"):
                     info["related_pdmr"] = val
             if not info.get("related_pdmr_position") and m_pos:
@@ -348,13 +509,16 @@ def _extract_person_info(lines: list[str]) -> dict:
         for line in lines:
             m = _RE["name"].search(line)
             if m:
-                info["name"] = m.group(1).strip()
+                info["name"] = re.sub(r"\s+", " ", m.group(1).strip())
                 break
 
     # For legal entities: enrich the display name with the related PDMR
     if info.get("related_pdmr"):
         pos = info.get("position", "")
-        if "closely associated" in pos.lower() or "legal" in pos.lower():
+        if any(
+            k in pos.lower()
+            for k in ("closely associated", "legal", "lähipiiri", "oikeushenkilö")
+        ):
             # Use related PDMR's position as the display position
             if info.get("related_pdmr_position"):
                 info["position"] = info["related_pdmr_position"]
@@ -374,13 +538,13 @@ def _extract_transaction(lines: list[str]) -> dict:
         if not txn.get("txn_date"):
             m = _RE["txn_date"].search(line)
             if m:
-                txn["txn_date"] = m.group(1)
+                txn["txn_date"] = _normalize_txn_date(m.group(1)) or m.group(1)
 
         if not txn.get("venue"):
             m = _RE["venue"].search(line)
             if m:
                 txn["venue"] = m.group(1).strip()
-            elif "outside a trading venue" in line.lower():
+            elif "outside a trading venue" in line.lower() or "kauppapaikka ei sovellu" in line.lower():
                 txn["venue"] = "Outside a trading venue"
 
         if not txn.get("instrument"):
@@ -399,7 +563,7 @@ def _extract_transaction(lines: list[str]) -> dict:
                 txn["nature"] = m.group(1).strip()
 
         # Track when we enter the aggregated section
-        if re.search(r"aggregated\s+transaction", line, re.I):
+        if re.search(r"aggregated\s+transaction|yhdistetyt tiedot", line, re.I):
             in_aggregated = True
 
         # Individual trade details — with (N): prefix
@@ -441,7 +605,7 @@ def _extract_transaction(lines: list[str]) -> dict:
 
         # Fallback: standalone "Volume: X" in aggregated section (separate lines)
         if in_aggregated and not txn.get("agg_volume"):
-            m = re.match(r"^Volume\s*:\s*([\d\s,.]+)$", line, re.I)
+            m = re.match(r"^(?:Volume|Volyymi)\s*:\s*([\d\s,.]+)$", line, re.I)
             if m:
                 txn["agg_volume"] = _clean_num(m.group(1))
 
@@ -468,14 +632,18 @@ def _extract_transaction(lines: list[str]) -> dict:
 
 
 def _classify(nature: str) -> str:
-    """Map transaction nature to BUY / SELL / OTHER."""
+    """Map transaction nature to BUY / SELL / OTHER (English + Finnish MAR wording)."""
     n = (nature or "").upper()
-    if "ACQUISITION" in n:
+    if any(k in n for k in ("ACQUISITION", "HANKINTA", "PURCHASE", "SUBSCRIPTION", "MERKINTÄ")):
         return "BUY"
-    elif "DISPOSAL" in n:
+    if any(k in n for k in ("DISPOSAL", "LUOVUTUS", "SALE")):
         return "SELL"
-    else:
-        return "OTHER"
+    # Bare OSTO/MYYNTI after the multi-letter keywords so we don't false-positive.
+    if re.search(r"\bOSTO\b", n) or n.strip() == "OSTO":
+        return "BUY"
+    if re.search(r"\bMYYNTI\b", n) or n.strip() == "MYYNTI":
+        return "SELL"
+    return "OTHER"
 
 
 # ─── Data Loading ─────────────────────────────────────────────────────────────
@@ -485,9 +653,26 @@ _TODAY = datetime.now(timezone.utc).date()
 
 def _fix_date(raw: str | None) -> pd.Timestamp | None:
     """Parse a date string, fixing YYYY-DD-MM typos (day/month swapped)."""
-    if not raw or not isinstance(raw, str):
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)):
         return pd.NaT
+    if isinstance(raw, pd.Timestamp):
+        return pd.NaT if pd.isna(raw) else raw
+    if not isinstance(raw, str):
+        try:
+            ts = pd.Timestamp(raw)
+            return pd.NaT if pd.isna(ts) else ts
+        except (ValueError, TypeError):
+            return pd.NaT
     raw = raw.strip()
+
+    # Finnish D.M.YYYY (e.g. 26.8.2026)
+    m_fi = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})$", raw)
+    if m_fi:
+        day, month, year = int(m_fi.group(1)), int(m_fi.group(2)), int(m_fi.group(3))
+        try:
+            return pd.Timestamp(datetime(year, month, day).date())
+        except ValueError:
+            return pd.NaT
 
     # Extract components from YYYY-XX-YY
     m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw)
@@ -555,6 +740,7 @@ def _save_cache(df: pd.DataFrame, days: int):
                 save_df[col] = save_df[col].dt.strftime("%Y-%m-%d %H:%M:%S %z").where(save_df[col].notna(), None)
     records = save_df.where(save_df.notna(), None).to_dict(orient="records")
     payload = {
+        "version": CACHE_VERSION,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "days_fetched": days,
         "count": len(records),
@@ -569,6 +755,8 @@ def _load_cache() -> tuple[pd.DataFrame | None, dict | None]:
         return None, None
     try:
         data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        if data.get("version") != CACHE_VERSION:
+            return None, None
         records = data.get("transactions", [])
         if not records:
             return None, None
@@ -584,64 +772,114 @@ def _load_cache() -> tuple[pd.DataFrame | None, dict | None]:
         return None, None
 
 
-def _fetch_and_cache(days: int) -> pd.DataFrame:
-    """Fetch from Nasdaq, parse, save to cache, return DataFrame."""
+def _attach_listing_meta(txn: dict, item: dict) -> dict:
+    """Stamp listing metadata onto a parsed transaction."""
+    company = item.get("company", "Unknown")
+    txn["source_url"] = item.get("messageUrl", "")
+    txn["release_time"] = item.get("releaseTime", "")
+    txn["source_company"] = company
+    txn["disclosure_id"] = item.get("disclosureId", "")
+    txn["headline"] = item.get("headline", "")
+    txn["market"] = item.get("market", "")
+    txn["language"] = item.get("language") or item.get("_query_lang") or ""
+    # Listing company name is stable across EN/FI versions of the same issuer.
+    if company and company != "Unknown":
+        txn["issuer"] = company
+    return txn
+
+
+def _fetch_and_cache(days: int, existing_df: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Fetch from Nasdaq, parse, save to cache, return DataFrame.
+
+    Reuses already-parsed disclosure IDs from `existing_df` so refresh only
+    downloads new announcements.
+    """
     status = st.status(f"Fetching insider transactions (last {days} days)...", expanded=True)
 
     with status:
-        st.write(f"Fetching announcements from {len(MARKETS)} markets (Main Market + First North)...")
+        st.write(
+            f"Fetching announcements from {len(MARKETS)} markets "
+            "(Helsinki Main Market + First North Finland, English and Finnish)..."
+        )
         listings = fetch_listings(days)
-        st.write(f"Found **{len(listings)}** announcements.")
+        st.write(f"Found **{len(listings)}** unique announcements.")
 
         if not listings:
             status.update(label="No announcements found", state="error")
             return pd.DataFrame()
 
+        have_ids: set[str] = set()
+        if existing_df is not None and not existing_df.empty and "disclosure_id" in existing_df.columns:
+            have_ids = set(existing_df["disclosure_id"].dropna().astype(str))
+
+        to_fetch = [item for item in listings if str(item.get("disclosureId", "")) not in have_ids]
+        reused = len(listings) - len(to_fetch)
+        if reused:
+            st.write(f"Reusing **{reused}** already-parsed announcements; fetching **{len(to_fetch)}** new.")
+
         all_txns: list[dict] = []
         errors = 0
-        progress = st.progress(0, text="Parsing announcements...")
+        unparsed = 0
 
-        for i, item in enumerate(listings):
-            company = item.get("company", "Unknown")
-            msg_url = item.get("messageUrl", "")
-            progress.progress(
-                (i + 1) / len(listings),
-                text=f"Parsing {i + 1}/{len(listings)}: {company}",
-            )
-            try:
-                r = _get(msg_url)
-                txns = parse_announcement(r.text)
-                for txn in txns:
-                    txn["source_url"] = msg_url
-                    txn["release_time"] = item.get("releaseTime", "")
-                    txn["source_company"] = company
-                    txn["disclosure_id"] = item.get("disclosureId", "")
-                    txn["headline"] = item.get("headline", "")
-                    txn["market"] = item.get("market", "")
-                all_txns.extend(txns)
-            except Exception as e:
-                errors += 1
-                st.warning(f"Failed to parse: {company} — {e}")
-
-        progress.empty()
+        if to_fetch:
+            progress = st.progress(0, text="Parsing announcements...")
+            for i, item in enumerate(to_fetch):
+                company = item.get("company", "Unknown")
+                msg_url = item.get("messageUrl", "")
+                progress.progress(
+                    (i + 1) / len(to_fetch),
+                    text=f"Parsing {i + 1}/{len(to_fetch)}: {company}",
+                )
+                try:
+                    r = _get(msg_url)
+                    txns = parse_announcement(r.text)
+                    if not txns:
+                        unparsed += 1
+                    for txn in txns:
+                        all_txns.append(_attach_listing_meta(txn, item))
+                except Exception as e:
+                    errors += 1
+                    st.warning(f"Failed to parse: {company} — {e}")
+            progress.empty()
 
         if errors:
-            st.write(f"Completed with **{errors}** errors.")
+            st.write(f"Completed with **{errors}** fetch errors.")
+        if unparsed:
+            st.write(f"**{unparsed}** announcements produced no parseable trades.")
+
+        new_df = pd.DataFrame(all_txns) if all_txns else pd.DataFrame()
+
+        listing_ids = {str(item.get("disclosureId", "")) for item in listings}
+        frames = []
+        if existing_df is not None and not existing_df.empty and "disclosure_id" in existing_df.columns:
+            keep = existing_df[existing_df["disclosure_id"].astype(str).isin(listing_ids)]
+            if not keep.empty:
+                frames.append(keep)
+        if not new_df.empty:
+            frames.append(new_df)
+
+        if not frames:
+            status.update(label="No transactions parsed", state="error")
+            return pd.DataFrame()
+
+        df = pd.concat(frames, ignore_index=True)
+        subset = [c for c in ["disclosure_id", "txn_date", "name", "agg_volume", "nature", "venue"] if c in df.columns]
+        if subset:
+            df = df.drop_duplicates(subset=subset, keep="last")
+        # Collapse EN/FI pairs of the same trade that slipped listing-level dedupe.
+        if "language" in df.columns:
+            df = df.sort_values("language", key=lambda s: s.ne("en"), kind="stable")
+        content_subset = [c for c in ["issuer", "name", "txn_date", "agg_volume", "nature", "venue"] if c in df.columns]
+        if content_subset:
+            df = df.drop_duplicates(subset=content_subset, keep="first")
+        df = _clean_dataframe(df)
 
         status.update(
-            label=f"Loaded {len(all_txns)} transactions from {len(listings)} announcements",
+            label=f"Loaded {len(df)} transactions from {len(listings)} announcements",
             state="complete",
         )
 
-    if not all_txns:
-        return pd.DataFrame()
-
-    df = pd.DataFrame(all_txns)
-    df = _clean_dataframe(df)
-
-    # Save to disk
     _save_cache(df, days)
-
     return df
 
 
@@ -666,6 +904,22 @@ def apply_filters(df: pd.DataFrame, companies, txn_type, min_value, hide_other, 
     return filtered
 
 
+def _period_mask(data: pd.DataFrame, days: int) -> pd.Series:
+    """Mask rows disclosed (preferred) or traded within the last `days` days."""
+    now_utc = pd.Timestamp.now(tz="UTC")
+    if "release_time" in data.columns and data["release_time"].notna().any():
+        rt = data["release_time"]
+        if getattr(rt.dtype, "tz", None) is None:
+            cutoff = now_utc.tz_localize(None) - pd.Timedelta(days=days)
+        else:
+            cutoff = now_utc - pd.Timedelta(days=days)
+        return rt >= cutoff
+    cutoff = now_utc.tz_localize(None).normalize() - pd.Timedelta(days=days)
+    if "txn_date" not in data.columns:
+        return pd.Series(False, index=data.index)
+    return data["txn_date"] >= cutoff
+
+
 # ─── Dashboard ────────────────────────────────────────────────────────────────
 
 st.set_page_config(
@@ -676,7 +930,10 @@ st.set_page_config(
 )
 
 st.title("Helsinki Insider Trading Dashboard")
-st.caption("Nasdaq Helsinki — Managers' Transactions (PDMR)")
+st.caption(
+    "Nasdaq Helsinki Main Market and First North Finland — Managers' Transactions (PDMR). "
+    "Includes Finnish-only filings."
+)
 
 # ── Data loading (from cache or fetch) ────────────────────────────────────────
 
@@ -703,7 +960,7 @@ if df.empty:
         st.header("Data")
         refresh_days = st.number_input("Days to fetch", min_value=1, max_value=730, value=DEFAULT_DAYS)
         if st.button("Refresh Data", type="primary"):
-            st.session_state["df"] = _fetch_and_cache(refresh_days)
+            st.session_state["df"] = _fetch_and_cache(refresh_days, existing_df=st.session_state.get("df"))
             st.session_state["meta"] = {
                 "fetched_at": datetime.now(timezone.utc).isoformat(),
                 "days_fetched": refresh_days,
@@ -727,7 +984,7 @@ with st.sidebar:
 
     refresh_days = st.number_input("Days to fetch", min_value=1, max_value=730, value=int(days_fetched) if isinstance(days_fetched, (int, float)) else DEFAULT_DAYS)
     if st.button("Refresh Data", type="primary"):
-        st.session_state["df"] = _fetch_and_cache(refresh_days)
+        st.session_state["df"] = _fetch_and_cache(refresh_days, existing_df=df)
         st.session_state["meta"] = {
             "fetched_at": datetime.now(timezone.utc).isoformat(),
             "days_fetched": refresh_days,
@@ -763,7 +1020,7 @@ with st.sidebar:
     if not selected_companies:
         selected_companies = companies_list
 
-    txn_type = st.radio("Transaction Type", ["All", "BUY", "SELL", "OTHER"], horizontal=True)
+    txn_type = st.radio("Transaction Type", ["All", "BUY", "SELL"], horizontal=True)
     hide_other = st.checkbox("Hide incentives / other (show only Buy & Sell)", value=True)
     min_value = st.number_input("Min Total Value (EUR)", min_value=0, value=0, step=1000)
 
@@ -775,11 +1032,10 @@ if fdf.empty:
     st.stop()
 
 # ── Tabs ──────────────────────────────────────────────────────────────────────
-tab1, tab2, tab2b, tab3, tab4, tab5 = st.tabs(
+tab1, tab2, tab3, tab4, tab5 = st.tabs(
     [
         "Recent Transactions",
-        "Last 7 Days",
-        "Last 30 Days",
+        "Period Snapshot",
         "Trends",
         "Actionable Insights",
         "Company Analysis",
@@ -788,7 +1044,8 @@ tab1, tab2, tab2b, tab3, tab4, tab5 = st.tabs(
 
 # Column rename map (shared across tabs)
 col_rename = {
-    "txn_date": "Date",
+    "txn_date": "Traded",
+    "release_time": "Disclosed",
     "issuer": "Company",
     "name": "Person",
     "position": "Position",
@@ -803,53 +1060,159 @@ col_rename = {
     "source_url": "Link",
 }
 
+
+def _fmt_date(val) -> str:
+    if pd.isna(val):
+        return ""
+    ts = pd.Timestamp(val)
+    if ts.tz is not None or ts.hour or ts.minute:
+        return ts.strftime("%Y-%m-%d %H:%M")
+    return ts.strftime("%Y-%m-%d")
+
+
+_MONEY_COLS = {
+    "Total Value (EUR)",
+    "Buy Volume (EUR)",
+    "Sell Volume (EUR)",
+    "Buy (EUR)",
+    "Sell (EUR)",
+}
+_TYPE_COLORS = {"BUY": "#00c853", "SELL": "#ff1744", "OTHER": "#9e9e9e"}
+
+
+def _is_na(val) -> bool:
+    if val is None:
+        return True
+    try:
+        return bool(pd.isna(val))
+    except (ValueError, TypeError):
+        return False
+
+
+def _table_cell(col: str, val) -> str:
+    """Format one cell as HTML. Avoids pyarrow (blocked by Windows App Control)."""
+    if _is_na(val):
+        return ""
+
+    if col in ("Traded", "Disclosed"):
+        return html.escape(_fmt_date(val))
+    if col in _MONEY_COLS:
+        try:
+            return f"{float(val):,.0f}"
+        except (TypeError, ValueError):
+            return html.escape(str(val))
+    if col == "Net (EUR)":
+        try:
+            return f"{float(val):+,.0f}"
+        except (TypeError, ValueError):
+            return html.escape(str(val))
+    if col == "Shares":
+        try:
+            return f"{float(val):,.0f}"
+        except (TypeError, ValueError):
+            return html.escape(str(val))
+    if col in ("Avg Price (EUR)", "Avg Price"):
+        try:
+            return f"{float(val):,.4f}"
+        except (TypeError, ValueError):
+            return html.escape(str(val))
+    if col == "Type":
+        color = _TYPE_COLORS.get(str(val), "#9e9e9e")
+        return f'<span style="color:{color};font-weight:700">{html.escape(str(val))}</span>'
+    if col == "Signal":
+        if val == "Strong Buy":
+            return (
+                '<span style="background:rgba(0,200,83,0.2);color:#00c853;'
+                'padding:2px 8px;border-radius:4px">Strong Buy</span>'
+            )
+        if val == "Strong Sell":
+            return (
+                '<span style="background:rgba(255,23,68,0.2);color:#ff1744;'
+                'padding:2px 8px;border-radius:4px">Strong Sell</span>'
+            )
+        return html.escape(str(val))
+    if col == "Link" and val:
+        href = html.escape(str(val), quote=True)
+        return f'<a href="{href}" target="_blank" rel="noopener">View</a>'
+    return html.escape(str(val))
+
+
+def _show_table(data, *, height: int | None = None) -> None:
+    """Render a DataFrame as HTML so Streamlit never imports pyarrow."""
+    if data is None:
+        st.caption("No rows.")
+        return
+    if hasattr(data, "data") and not isinstance(data, pd.DataFrame):
+        data = data.data
+    df = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+    if df.empty:
+        st.caption("No rows.")
+        return
+
+    cols = [str(c) for c in df.columns]
+    head = "".join(f"<th>{html.escape(c)}</th>" for c in cols)
+    body_rows = []
+    for rec in df.to_dict(orient="records"):
+        tds = "".join(f"<td>{_table_cell(c, rec.get(c))}</td>" for c in cols)
+        body_rows.append(f"<tr>{tds}</tr>")
+    wrap = f"max-height:{height}px;overflow:auto;" if height else ""
+    st.html(
+        f"""<div style="{wrap}border:1px solid rgba(128,128,128,0.25);border-radius:8px;">
+<table style="width:100%;border-collapse:collapse;font-size:13px;">
+<thead style="position:sticky;top:0;background:var(--background-color, #1e1e1e);">
+<tr>{head}</tr>
+</thead>
+<tbody>{"".join(body_rows)}</tbody>
+</table>
+</div>
+<style>
+table th, table td {{ padding:6px 10px; text-align:left; border-bottom:1px solid rgba(128,128,128,0.15); white-space:nowrap; }}
+table th {{ font-weight:600; }}
+</style>"""
+    )
+
+
 # ── Tab 1: Recent Transactions ────────────────────────────────────────────────
 with tab1:
     st.subheader("Recent Insider Transactions")
 
+    buys = fdf[fdf["txn_type"] == "BUY"] if "txn_type" in fdf.columns else fdf.iloc[0:0]
+    sells = fdf[fdf["txn_type"] == "SELL"] if "txn_type" in fdf.columns else fdf.iloc[0:0]
+    buy_total = buys["total_value"].sum() if not buys.empty else 0
+    sell_total = sells["total_value"].sum() if not sells.empty else 0
+    net_flow = buy_total - sell_total
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Transactions", len(fdf))
+    m2.metric("Buy volume", f"{buy_total:,.0f} EUR")
+    m3.metric("Sell volume", f"{sell_total:,.0f} EUR")
+    if net_flow > 0:
+        m4.metric("Net flow", f"{net_flow:+,.0f} EUR", delta="Net buying")
+    elif net_flow < 0:
+        m4.metric("Net flow", f"{net_flow:+,.0f} EUR", delta="Net selling")
+    else:
+        m4.metric("Net flow", f"{net_flow:+,.0f} EUR")
+
     display_cols = [
+        "release_time",
         "txn_date",
         "issuer",
         "name",
         "position",
         "txn_type",
-        "nature",
         "agg_volume",
         "agg_price",
         "total_value",
-        "market",
-        "venue",
-        "isin",
         "source_url",
     ]
     available_cols = [c for c in display_cols if c in fdf.columns]
+    sort_col = "release_time" if "release_time" in fdf.columns else "txn_date"
     tdf = fdf[available_cols].copy()
-    tdf = tdf.sort_values("txn_date", ascending=False, na_position="last")
+    tdf = tdf.sort_values(sort_col, ascending=False, na_position="last")
     tdf = tdf.rename(columns=col_rename)
 
-    def _color_type(val):
-        if val == "BUY":
-            return "color: #00c853; font-weight: bold"
-        elif val == "SELL":
-            return "color: #ff1744; font-weight: bold"
-        return "color: #9e9e9e"
+    _show_table(tdf, height=560)
 
-    styled = tdf.style.map(_color_type, subset=["Type"] if "Type" in tdf.columns else [])
-    if "Total Value (EUR)" in tdf.columns:
-        styled = styled.format({"Total Value (EUR)": "{:,.0f}", "Shares": "{:,.0f}", "Avg Price (EUR)": "{:,.4f}"})
-    if "Date" in tdf.columns:
-        styled = styled.format({"Date": lambda x: x.strftime("%Y-%m-%d") if pd.notna(x) else ""})
-
-    st.dataframe(
-        styled,
-        width="stretch",
-        height=600,
-        column_config={
-            "Link": st.column_config.LinkColumn("Link", display_text="View"),
-        },
-    )
-
-    st.caption(f"Showing {len(tdf)} transactions")
+    st.caption(f"Showing {len(tdf)} transactions · sorted by disclosure time")
 
 def _render_insights(data: pd.DataFrame, period_label: str):
     """Render insight summary cards for a given time-filtered DataFrame."""
@@ -882,7 +1245,7 @@ def _render_insights(data: pd.DataFrame, period_label: str):
         if not buys.empty:
             top_buys = buys.groupby("issuer")["total_value"].sum().nlargest(5).reset_index()
             top_buys.columns = ["Company", "Buy Volume (EUR)"]
-            st.dataframe(top_buys.style.format({"Buy Volume (EUR)": "{:,.0f}"}), width="stretch")
+            _show_table(top_buys)
         else:
             st.caption("No buys this period.")
 
@@ -891,37 +1254,31 @@ def _render_insights(data: pd.DataFrame, period_label: str):
         if not sells.empty:
             top_sells = sells.groupby("issuer")["total_value"].sum().nlargest(5).reset_index()
             top_sells.columns = ["Company", "Sell Volume (EUR)"]
-            st.dataframe(top_sells.style.format({"Sell Volume (EUR)": "{:,.0f}"}), width="stretch")
+            _show_table(top_sells)
         else:
             st.caption("No sells this period.")
 
     st.divider()
     st.markdown("**Largest Single Transactions**")
-    largest = data.nlargest(5, "total_value")[
-        ["txn_date", "issuer", "name", "txn_type", "agg_volume", "agg_price", "total_value"]
-    ].copy()
-    largest.columns = ["Date", "Company", "Person", "Type", "Shares", "Avg Price", "Total Value (EUR)"]
-    st.dataframe(
-        largest.style.format({"Total Value (EUR)": "{:,.0f}", "Shares": "{:,.0f}", "Avg Price": "{:,.4f}"}),
-        width="stretch",
-    )
+    largest_cols = [c for c in ["txn_date", "issuer", "name", "txn_type", "agg_volume", "agg_price", "total_value"] if c in data.columns]
+    largest = data.nlargest(5, "total_value")[largest_cols].copy()
+    largest = largest.rename(columns=col_rename)
+    _show_table(largest)
 
 
-# ── Tab 2: Last 7 Days ────────────────────────────────────────────────────────
+# ── Tab 2: Period Snapshot ────────────────────────────────────────────────────
 with tab2:
-    st.subheader("Last 7 Days")
-
-    today = pd.Timestamp.now().normalize()
-    mask_7d = fdf["txn_date"] >= (today - pd.Timedelta(days=7)) if "txn_date" in fdf.columns else pd.Series(False, index=fdf.index)
-    _render_insights(fdf[mask_7d], "the last 7 days")
-
-# ── Tab 2b: Last 30 Days ─────────────────────────────────────────────────────
-with tab2b:
-    st.subheader("Last 30 Days")
-
-    today = pd.Timestamp.now().normalize()
-    mask_30d = fdf["txn_date"] >= (today - pd.Timedelta(days=30)) if "txn_date" in fdf.columns else pd.Series(False, index=fdf.index)
-    _render_insights(fdf[mask_30d], "the last 30 days")
+    period_days = st.radio(
+        "Period",
+        [7, 30],
+        format_func=lambda d: f"Last {d} days",
+        horizontal=True,
+        key="period_days",
+    )
+    st.subheader(f"Last {period_days} Days")
+    st.caption("Window is based on disclosure time (when the market was told), not trade date.")
+    mask = _period_mask(fdf, period_days)
+    _render_insights(fdf[mask], f"the last {period_days} days")
 
 
 # ── Tab 3: Trends ─────────────────────────────────────────────────────────────
@@ -1038,14 +1395,25 @@ with tab4:
         if large.empty:
             st.caption(f"No transactions above {threshold:,.0f} EUR.")
         else:
-            for _, row in large.head(20).iterrows():
-                icon = "\U0001F7E2" if row["txn_type"] == "BUY" else "\U0001F534"
-                date_str = row["txn_date"].strftime("%Y-%m-%d") if pd.notna(row["txn_date"]) else "N/A"
-                st.markdown(
-                    f"{icon} **{row['issuer']}** — {row['name']} ({row['position'] if 'position' in row.index and pd.notna(row['position']) else 'N/A'}) "
-                    f"**{row['txn_type']}** {row['agg_volume']:,.0f} shares @ {row['agg_price']:,.2f} EUR = "
-                    f"**{row['total_value']:,.0f} EUR** on {date_str}"
-                )
+            alert_cols = [
+                c
+                for c in [
+                    "release_time",
+                    "txn_date",
+                    "issuer",
+                    "name",
+                    "position",
+                    "txn_type",
+                    "agg_volume",
+                    "agg_price",
+                    "total_value",
+                    "source_url",
+                ]
+                if c in large.columns
+            ]
+            adf = large[alert_cols].head(20).rename(columns=col_rename)
+            _show_table(adf)
+            st.caption(f"{len(large)} transactions above {threshold:,.0f} EUR (showing top 20)")
 
         st.divider()
 
@@ -1087,17 +1455,14 @@ with tab4:
             st.markdown("**By Transaction Count**")
             active_count = trade_df.groupby("issuer").size().reset_index(name="Transactions")
             active_count = active_count.sort_values("Transactions", ascending=False).head(10)
-            st.dataframe(active_count, width="stretch")
+            _show_table(active_count)
 
         with c2:
             st.markdown("**By Total Value**")
             active_val = trade_df.groupby("issuer")["total_value"].sum().reset_index()
             active_val.columns = ["Company", "Total Value (EUR)"]
             active_val = active_val.sort_values("Total Value (EUR)", ascending=False).head(10)
-            st.dataframe(
-                active_val.style.format({"Total Value (EUR)": "{:,.0f}"}),
-                width="stretch",
-            )
+            _show_table(active_val)
 
         st.divider()
 
@@ -1113,19 +1478,7 @@ with tab4:
         ratio = ratio.sort_values("net", ascending=False).reset_index()
         ratio.columns = ["Company", "Buy (EUR)", "Sell (EUR)", "Net (EUR)", "Signal"]
 
-        def _color_signal(val):
-            if val == "Strong Buy":
-                return "background-color: rgba(0,200,83,0.2); color: #00c853"
-            elif val == "Strong Sell":
-                return "background-color: rgba(255,23,68,0.2); color: #ff1744"
-            return ""
-
-        st.dataframe(
-            ratio.style.map(_color_signal, subset=["Signal"]).format(
-                {"Buy (EUR)": "{:,.0f}", "Sell (EUR)": "{:,.0f}", "Net (EUR)": "{:+,.0f}"}
-            ),
-            width="stretch",
-        )
+        _show_table(ratio)
 
 
 # ── Tab 5: Company Analysis ──────────────────────────────────────────────────
@@ -1199,21 +1552,25 @@ with tab5:
             )
             person_agg.columns = ["Person", "Position", "Type", "Transactions", "Total Value (EUR)"]
             person_agg = person_agg.sort_values("Total Value (EUR)", ascending=False)
-            st.dataframe(
-                person_agg.style.format({"Total Value (EUR)": "{:,.0f}"}),
-                width="stretch",
-            )
+            _show_table(person_agg)
 
             # Full transaction table
             st.markdown("#### All Transactions")
-            show_cols = ["txn_date", "name", "position", "txn_type", "nature", "agg_volume", "agg_price", "total_value", "venue", "source_url"]
+            show_cols = [
+                "release_time",
+                "txn_date",
+                "name",
+                "position",
+                "txn_type",
+                "nature",
+                "agg_volume",
+                "agg_price",
+                "total_value",
+                "venue",
+                "source_url",
+            ]
             show_cols = [c for c in show_cols if c in cdf.columns]
-            ctable = cdf[show_cols].sort_values("txn_date", ascending=False)
+            sort_col = "release_time" if "release_time" in cdf.columns else "txn_date"
+            ctable = cdf[show_cols].sort_values(sort_col, ascending=False)
             ctable = ctable.rename(columns=col_rename)
-            st.dataframe(
-                ctable,
-                width="stretch",
-                column_config={
-                    "Link": st.column_config.LinkColumn("Link", display_text="View"),
-                },
-            )
+            _show_table(ctable)
