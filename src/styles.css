@@ -1,0 +1,76 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "IBM Plex Serif", ui-serif, Georgia, serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --color-background: #0b0d10;
+  --color-foreground: #e8eaed;
+  --color-card: #13171c;
+  --color-card-foreground: #e8eaed;
+  --color-popover: #171c22;
+  --color-popover-foreground: #e8eaed;
+  --color-primary: #d5dbe3;
+  --color-primary-foreground: #0b0d10;
+  --color-secondary: #1a2028;
+  --color-secondary-foreground: #e8eaed;
+  --color-muted: #1a2028;
+  --color-muted-foreground: #8b939e;
+  --color-accent: #222932;
+  --color-accent-foreground: #e8eaed;
+  --color-destructive: #c45c66;
+  --color-border: #252c36;
+  --color-input: #252c36;
+  --color-ring: #c5ccd6;
+  --color-buy: #3d9a6e;
+  --color-sell: #c45c66;
+  --color-other: #8b939e;
+
+  --radius-xs: 4px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 24px;
+  --radius-2xl: 28px;
+
+  --shadow-panel: 0 12px 40px rgba(0, 0, 0, 0.28);
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+  }
+
+  button:not(:disabled),
+  [role="button"]:not(:disabled) {
+    cursor: pointer;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
